@@ -1,0 +1,25 @@
+# Build artifacts
+firmware/build/
+*.bin
+*.elf
+*.map
+*.o
+*.a
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment
+.env
+*.env.local
+
+# Logs
+*.log

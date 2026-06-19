@@ -1,0 +1,32 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "app_event.c"
+        "app_input.c"
+        "app_display.c"
+        "app_stock.c"
+        "app_stock_chart.c"
+        "app_radio.c"
+        "app_wifi.c"
+        "app_web.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        epaper_driver
+        board_power
+        i2c_bsp
+        es8311_codec
+        ft6336_touch
+        mp3_decoder
+        psram_ringbuf
+        esp_event
+        nvs_flash
+        esp_timer
+        esp_driver_i2s
+        esp_wifi
+        esp_netif
+        esp_http_client
+        esp_http_server
+        mbedtls
+        json
+)

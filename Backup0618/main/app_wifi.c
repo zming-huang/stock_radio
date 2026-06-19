@@ -1,0 +1,253 @@
+#include "app_wifi.h"
+#include "app_display.h"
+#include "user_config.h"
+
+#include <string.h>
+#include <esp_log.h>
+#include <esp_wifi.h>
+#include <esp_event.h>
+#include <nvs_flash.h>
+#include <nvs.h>
+#include <lwip/inet.h>
+#include <lwip/netdb.h>
+#include <lwip/dns.h>
+
+#define TAG "AppWiFi"
+
+/* ---- SoftAP configuration ---- */
+#define AP_SSID             "StockRadio"
+#define AP_PASS             "12345678"
+#define AP_MAX_CONN         4
+#define AP_CHANNEL          6
+
+/* ---- Debug credentials (fallback when NVS is empty) ---- */
+#define DEBUG_SSID          "wwnm"
+#define DEBUG_PASS          "huang87096890"
+
+/* ---- STA fallback ---- */
+#define STA_MAX_RETRY       3
+
+/* ---- NVS ---- */
+#define NVS_NAMESPACE       "stock_radio"
+#define NVS_KEY_STA_SSID    "sta_ssid"
+#define NVS_KEY_STA_PASS    "sta_pass"
+#define NVS_KEY_STOCK_CODES "stock_codes"
+
+/* ---- Internal state ---- */
+static bool         s_sta_connected = false;
+static char         s_sta_ip_str[16] = "0.0.0.0";
+static char         s_ap_ip_str[16] = "0.0.0.0";
+static int          s_sta_retry_count = 0;
+static bool         s_wifi_inited = false;
+
+/* ---- WiFi event handler ---- */
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                                int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        /* STA started — connect if we have saved creds */
+        nvs_handle_t nvs;
+        if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+            char ssid[33] = {0}, pass[65] = {0};
+            size_t len = sizeof(ssid);
+            bool has_creds = false;
+            if (nvs_get_str(nvs, NVS_KEY_STA_SSID, ssid, &len) == ESP_OK) {
+                len = sizeof(pass);
+                if (nvs_get_str(nvs, NVS_KEY_STA_PASS, pass, &len) == ESP_OK) {
+                    has_creds = true;
+                }
+            }
+            nvs_close(nvs);
+            if (has_creds) {
+                /* Trim trailing whitespace from SSID */
+                int slen = strlen(ssid);
+                while (slen > 0 && ssid[slen-1] == ' ') { ssid[--slen] = '\0'; }
+                ESP_LOGI(TAG, "Connecting to saved STA '%s'", ssid);
+                wifi_config_t sta_cfg = {0};
+                strncpy((char*)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+                strncpy((char*)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+                sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+                esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+                esp_wifi_connect();
+            } else {
+                ESP_LOGI(TAG, "No saved STA credentials — using debug credentials");
+                wifi_config_t sta_cfg = {0};
+                strncpy((char*)sta_cfg.sta.ssid, DEBUG_SSID, sizeof(sta_cfg.sta.ssid) - 1);
+                strncpy((char*)sta_cfg.sta.password, DEBUG_PASS, sizeof(sta_cfg.sta.password) - 1);
+                sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+                esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+                esp_wifi_connect();
+            }
+        }
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_sta_connected = false;
+        strcpy(s_sta_ip_str, "0.0.0.0");
+        app_display_update_wifi_icon(false);
+        if (s_sta_retry_count < STA_MAX_RETRY) {
+            s_sta_retry_count++;
+            ESP_LOGW(TAG, "STA disconnected, retry %d/%d", s_sta_retry_count, STA_MAX_RETRY);
+            esp_wifi_connect();
+        } else {
+            ESP_LOGE(TAG, "STA max retries reached");
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        esp_ip4addr_ntoa(&event->ip_info.ip, s_sta_ip_str, sizeof(s_sta_ip_str));
+        s_sta_connected = true;
+        s_sta_retry_count = 0;
+        ESP_LOGI(TAG, "STA got IP: %s", s_sta_ip_str);
+        app_display_update_wifi_icon(true);
+    }
+}
+
+/* ---- Public API ---- */
+
+esp_err_t app_wifi_init(void)
+{
+    if (s_wifi_inited) return ESP_OK;
+
+    ESP_LOGI(TAG, "Initializing WiFi subsystem");
+
+    /* ---- Init network interface ---- */
+    ESP_ERROR_CHECK(esp_netif_init());
+
+    /* ---- Create default STA and AP netifs ---- */
+    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+    assert(sta_netif);
+    esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
+    assert(ap_netif);
+
+    /* ---- WiFi init config ---- */
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    /* ---- Register event handlers ---- */
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                &wifi_event_handler, NULL));
+
+    /* ---- Configure dual mode (AP + STA) ---- */
+    wifi_config_t ap_config = {
+        .ap = {
+            .ssid = AP_SSID,
+            .ssid_len = strlen(AP_SSID),
+            .password = AP_PASS,
+            .max_connection = AP_MAX_CONN,
+            .channel = AP_CHANNEL,
+            .authmode = WIFI_AUTH_WPA_WPA2_PSK,
+        },
+    };
+
+    wifi_config_t sta_config = {
+        .sta = {
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+        },
+    };
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_config));
+
+    /* ---- Start WiFi ---- */
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* Record AP IP */
+    esp_netif_ip_info_t ip_info;
+    esp_netif_get_ip_info(ap_netif, &ip_info);
+    esp_ip4addr_ntoa(&ip_info.ip, s_ap_ip_str, sizeof(s_ap_ip_str));
+
+    s_wifi_inited = true;
+    ESP_LOGI(TAG, "WiFi initialized: AP=%s (StockRadio), AP_IP=%s", s_ap_ip_str, s_ap_ip_str);
+    return ESP_OK;
+}
+
+bool app_wifi_sta_is_connected(void)
+{
+    return s_sta_connected;
+}
+
+const char *app_wifi_sta_ip(void)
+{
+    return s_sta_ip_str;
+}
+
+const char *app_wifi_ap_ip(void)
+{
+    return s_ap_ip_str;
+}
+
+esp_err_t app_wifi_save_sta_creds(const char *ssid, const char *password)
+{
+    nvs_handle_t nvs;
+    char ssid_trimmed[33] = {0}, pass_trimmed[65] = {0};
+    int slen;
+
+    /* Trim trailing whitespace from SSID */
+    strncpy(ssid_trimmed, ssid, sizeof(ssid_trimmed) - 1);
+    slen = strlen(ssid_trimmed);
+    while (slen > 0 && ssid_trimmed[slen-1] == ' ') { ssid_trimmed[--slen] = '\0'; }
+
+    /* Trim trailing whitespace from password */
+    strncpy(pass_trimmed, password, sizeof(pass_trimmed) - 1);
+    slen = strlen(pass_trimmed);
+    while (slen > 0 && pass_trimmed[slen-1] == ' ') { pass_trimmed[--slen] = '\0'; }
+
+    esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "NVS open failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = nvs_set_str(nvs, NVS_KEY_STA_SSID, ssid_trimmed);
+    if (ret != ESP_OK) goto exit;
+    ret = nvs_set_str(nvs, NVS_KEY_STA_PASS, pass_trimmed);
+    if (ret != ESP_OK) goto exit;
+
+    ret = nvs_commit(nvs);
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "STA credentials saved: ssid='%s'", ssid_trimmed);
+    }
+
+exit:
+    nvs_close(nvs);
+    return ret;
+}
+
+esp_err_t app_wifi_save_stock_codes(const char *codes)
+{
+    nvs_handle_t nvs;
+    esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (ret != ESP_OK) return ret;
+
+    ret = nvs_set_str(nvs, NVS_KEY_STOCK_CODES, codes);
+    if (ret == ESP_OK) {
+        ret = nvs_commit(nvs);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Stock codes saved: '%s'", codes);
+        }
+    }
+    nvs_close(nvs);
+    return ret;
+}
+
+esp_err_t app_wifi_load_stock_codes(char *codes, size_t len)
+{
+    nvs_handle_t nvs;
+    esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (ret != ESP_OK) return ret;
+
+    size_t required = len;
+    ret = nvs_get_str(nvs, NVS_KEY_STOCK_CODES, codes, &required);
+    nvs_close(nvs);
+    return ret;
+}
+
+void app_wifi_sta_reconnect(void)
+{
+    s_sta_retry_count = 0;
+    esp_err_t ret = esp_wifi_connect();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(ret));
+    }
+}
