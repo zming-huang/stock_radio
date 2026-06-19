@@ -43,16 +43,37 @@ extern i2s_chan_handle_t g_i2s_tx_handle;
 /* ------------------------------------------------------------------ */
 #define TAG                     "AppRadio"
 
+/* Stack high-water-mark tracker — call once per task loop iteration.
+ * Logs whenever a new low is reached, so we can detect stack pressure
+ * at runtime without a debugger. */
+#define TRACK_STACK_HWM(min_var) do { \
+    UBaseType_t _hwm = uxTaskGetStackHighWaterMark(NULL); \
+    if (_hwm < (min_var)) { \
+        (min_var) = _hwm; \
+        ESP_LOGW(TAG, "HWM=%u (new low)", (unsigned)_hwm); \
+    } \
+} while(0)
+
 #define RINGBUF_SIZE            (512 * 1024)        /* 512 KB PSRAM */
 
 #define HTTP_READ_CHUNK         2048
 #define ICY_HEADER_BUF          1024
 
-#define TASK_STACK_HTTP         4096
-#define TASK_STACK_AUDIO        16384               /* MP3 decode needs stack (doubled per Phase 4 repair) */
+#define TASK_STACK_HTTP         8192
+#define TASK_STACK_AUDIO        32768               /* MP3 decode needs stack: minimp3 scratch struct ~16KB
+                                                 * plus call chain (mp3dec_decode_frame → L3_decode →
+                                                 * mp3d_synth_granule → mp3d_synth). 16384 was too tight
+                                                 * and caused stack-overflow manifesting as LoadStoreError
+                                                 * in mp3d_synth. Doubled to 32KB for safety margin. */
 
 #define HTTP_READER_PRIO        5
 #define AUDIO_PIPELINE_PRIO     8
+
+/* Backpressure watermark: pause HTTP reader when ring buffer fill exceeds
+ * this fraction of total capacity. This prevents overwriting unread data
+ * and bounds pipeline latency. */
+#define BACKPRESSURE_HIGH_WATER (RINGBUF_SIZE * 3 / 4)   /* 75% — pause */
+#define BACKPRESSURE_LOW_WATER  (RINGBUF_SIZE * 1 / 4)   /* 25% — resume */
 
 /* Default station (public SHOUTcast test stream — replace as needed) */
 #define DEFAULT_STATION_URI     "http://ice1.somafm.com/groovesalad-128-mp3"
@@ -131,6 +152,13 @@ static int s_current_volume = DEFAULT_VOLUME;
 
 /* Switching protection — true while a station switch is in progress */
 static bool s_radio_switching = false;
+
+/* Resource Epoch — incremented on every start/stop transition.
+ * Tasks capture the current epoch at start and compare on each loop
+ * iteration. If mismatched, the task is stale and must self-exit.
+ * This provides a robust cancellation token that works even if
+ * task notifications are delayed. */
+static uint32_t s_radio_epoch = 0;
 
 /* ------------------------------------------------------------------ */
 /*  Forward declarations                                               */
@@ -310,11 +338,24 @@ static void audio_pipeline_task(void *arg)
 
     int consecutive_errors = 0;
 
+    /* Stack high-water-mark tracking */
+    UBaseType_t audio_min_hwm = 0xFFFF;
+
     ESP_LOGI(TAG, "Audio pipeline task started on Core %d", xPortGetCoreID());
+
+    /* Capture epoch — if it changes externally, we must self-exit */
+    uint32_t my_epoch = s_radio_epoch;
     set_state(RADIO_PLAYING);
 
     while (get_state() == RADIO_PLAYING || get_state() == RADIO_CONNECTING)
     {
+        /* Track stack depth — flag if we dip below safety threshold */
+        TRACK_STACK_HWM(audio_min_hwm);
+        /* Resource Epoch check: if cancelled by mode switch, exit immediately */
+        if (my_epoch != s_radio_epoch) {
+            ESP_LOGI(TAG, "Epoch changed (task cancelled) — exiting");
+            break;
+        }
         /* ---- 1. Read raw MP3 data from ringbuf ---- */
         int need = MP3_IN_BUF_SIZE - mp3_buf_fill;
         if (need > 0) {
@@ -560,19 +601,47 @@ static void http_reader_task(void *arg)
 
     ESP_LOGI(TAG, "HTTP reader task started on Core %d", xPortGetCoreID());
 
+    /* Stack high-water-mark tracking — http_reader has only 4096 bytes */
+    UBaseType_t http_min_hwm = 0xFFFF;
+
+    /* Capture epoch — if it changes externally, we must self-exit */
+    uint32_t my_epoch = s_radio_epoch;
+
     while (get_state() == RADIO_PLAYING || get_state() == RADIO_CONNECTING)
     {
-        int read_len = esp_http_client_read(client, (char *)read_buf, HTTP_READ_CHUNK);
-        if (read_len < 0) {
-            ESP_LOGW(TAG, "HTTP read error: %d", read_len);
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
+        /* Track stack depth — high risk task, log every new low */
+        TRACK_STACK_HWM(http_min_hwm);
+
+        /* Resource Epoch check: if cancelled by mode switch, exit immediately */
+        if (my_epoch != s_radio_epoch) {
+            ESP_LOGI(TAG, "Epoch changed (task cancelled) — exiting");
+            break;
         }
-        if (read_len == 0) {
-            /* Stream ended? retry */
-            ESP_LOGW(TAG, "HTTP read returned 0 (stream ended?)");
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
+
+        /* Check for stop notification from app_radio_stop() */
+        if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
+            ESP_LOGI(TAG, "Received stop notification, exiting task");
+            break;
+        }
+
+        /* ---- Backpressure: pause if ring buffer is near capacity ----
+         * This prevents the HTTP producer from overwhelming the decoder
+         * and keeps pipeline latency bounded. When fill exceeds the
+         * high-water mark, we skip read cycles and let the decoder
+         * consume data until we're below the resume threshold. */
+        if (psram_ringbuf_free_space(s_ringbuf) < BACKPRESSURE_LOW_WATER) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;  /* re-check epoch/notification/free_space */
+        }
+
+        int read_len = esp_http_client_read(client, (char *)read_buf, HTTP_READ_CHUNK);
+        if (read_len <= 0) {
+            if (get_state() != RADIO_STOPPING) {
+                ESP_LOGW(TAG, "HTTP read error: %d, aborting stream", read_len);
+            } else {
+                ESP_LOGI(TAG, "HTTP read interrupted by stop signal (ret=%d)", read_len);
+            }
+            break;  /* Short-circuit: exit loop immediately — don't retry on broken client */
         }
 
         if (s_icy.metaint > 0) {
@@ -599,7 +668,7 @@ static void http_reader_task(void *arg)
 
                     if (meta_len > 0) {
                         if (meta_len <= remaining) {
-                            icy_parse_metadata(&s_icy, ptr + 1, meta_len - 1);
+                            icy_parse_metadata(&s_icy, ptr, meta_len);
                             ptr += meta_len;
                             remaining -= meta_len;
                         } else {
@@ -705,6 +774,10 @@ void app_radio_start(void)
     /* Unmute codec */
     es8311_codec_mute(false);
 
+    /* Advance epoch — invalidates any stale tasks still running */
+    s_radio_epoch++;
+    ESP_LOGD(TAG, "Radio epoch advanced to %lu", (unsigned long)s_radio_epoch);
+
     /* Set state (triggers task creation below) */
     set_state(RADIO_CONNECTING);
 
@@ -739,6 +812,12 @@ void app_radio_stop(void)
 
     ESP_LOGI(TAG, "Stopping radio (state=%s)...", s_state_names[st]);
 
+    /* Advance epoch — all existing tasks will see the mismatch and self-exit
+     * on their next iteration check. This is a cancellation-broadcast that
+     * works independently of task notifications (defense in depth). */
+    s_radio_epoch++;
+    ESP_LOGD(TAG, "Radio epoch advanced to %lu", (unsigned long)s_radio_epoch);
+
     /* Signal stop — tasks watch the state and run their OWN cleanup
      * (esp_http_client_cleanup, mp3_decoder_destroy, vTaskDelete(NULL))
      * before exiting. We only join them with a timeout; force-deleting a
@@ -746,14 +825,45 @@ void app_radio_stop(void)
      * leaks its socket / DMA state and breaks subsequent re-entry. */
     set_state(RADIO_STOPPING);
 
-    /* Wake the reader if it's blocked on a slow read so it notices STOPPING. */
+    /* ---- Graceful HTTP reader shutdown via task notification ---- */
     if (s_http_task) {
-        for (int i = 0; i < 30; i++) {            /* up to ~3s */
+        ESP_LOGI(TAG, "Signalling http_reader_task to terminate...");
+
+        /* Notify the reader task (checked via ulTaskNotifyTake in main loop) */
+        xTaskNotifyGive(s_http_task);
+
+        /* Wait for the task to self-exit (up to ~5s).
+         * The reader's main loop checks notifications before each read,
+         * so it will see the signal within one read timeout (~3s max). */
+        for (int i = 0; i < 50; i++) {
             vTaskDelay(pdMS_TO_TICKS(100));
-            if (eTaskGetState(s_http_task) == eDeleted) break;
+            if (eTaskGetState(s_http_task) == eDeleted) {
+                ESP_LOGI(TAG, "http_reader_task self-exited cleanly.");
+                break;
+            }
         }
+
+        /* If the task is still blocked on a socket read, abort its delay to
+         * force the read to fail, then let the error path (read_len <= 0 →
+         * break) handle the exit. */
         if (eTaskGetState(s_http_task) != eDeleted) {
-            ESP_LOGW(TAG, "http_reader did not self-exit — force deleting");
+            ESP_LOGW(TAG, "http_reader still blocked — aborting delay");
+            xTaskAbortDelay(s_http_task);
+            vTaskDelay(pdMS_TO_TICKS(200));
+
+            /* One last check */
+            for (int i = 0; i < 10; i++) {
+                if (eTaskGetState(s_http_task) == eDeleted) {
+                    ESP_LOGI(TAG, "http_reader_task exited after delay abort.");
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
+
+        /* Last resort — force delete (will leak socket, but avoids deadlock) */
+        if (eTaskGetState(s_http_task) != eDeleted) {
+            ESP_LOGW(TAG, "http_reader_task did not self-exit — force deleting");
             vTaskDelete(s_http_task);
         }
         s_http_task = NULL;

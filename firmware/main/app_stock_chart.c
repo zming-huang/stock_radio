@@ -163,30 +163,52 @@ static char *strip_jsonp(char *buf)
         return NULL;
     }
 
-    /* Find matching closing brace — scan for last '}' */
-    char *json_end = json_start;
-    int brace_depth = 0;
-    while (*json_end) {
-        if (*json_end == '{') brace_depth++;
-        else if (*json_end == '}') {
-            brace_depth--;
-            if (brace_depth == 0) break;  /* matched the opening brace */
-        }
-        json_end++;
-    }
-    if (brace_depth != 0) {
-        /* Try array-based fallback */
-        json_end = strrchr(json_start, '}');
+    ESP_LOGI(TAG, "Extracted Payload Start at Clear '%c'.", *json_start);
+
+    /* Reverse scan: find the LAST '}' — guaranteed to be the outermost
+     * JSON root closing brace (JSONP format: callback({...}); ).
+     * This avoids matching a nested inner '}' prematurely. */
+    char *json_end = strrchr(json_start, '}');
+    if (!json_end) {
+        /* No } found — try array root */
+        json_end = strrchr(json_start, ']');
         if (!json_end) {
-            ESP_LOGE(TAG, "Unmatched braces in JSONP response");
+            ESP_LOGE(TAG, "No closing brace/bracket found for JSON root");
             return NULL;
         }
     }
 
-    /* Strip trailing content after '}' */
+    ESP_LOGI(TAG, "Truncating Tail via Reverse-Scan... Terminated at absolute last '%c'.", *json_end);
+
+    /* Trim trailing content after the last '}' */
     json_end[1] = '\0';
 
-    ESP_LOGI(TAG, "Stripped JSON sequence confirmed. Leading '%c' found.", *json_start);
+    /* ---- Brace balance validation with string-aware state machine ----
+     * Simple brace counting fails when JSON contains literal { or } inside
+     * string values (e.g. {"a":"}"}). We must track string nesting and
+     * escape sequences to count only *structural* braces. */
+    int open_braces = 0, close_braces = 0;
+    int in_string = 0;
+    int escaped = 0;
+    for (char *c = json_start; c <= json_end; c++) {
+        if (escaped) {
+            escaped = 0;               /* consume the escape, ignore next char */
+        } else if (*c == '\\') {
+            escaped = 1;               /* start of escape sequence */
+        } else if (*c == '"') {
+            in_string = !in_string;    /* toggle string state */
+        } else if (!in_string) {
+            if (*c == '{') open_braces++;
+            else if (*c == '}') close_braces++;
+        }
+    }
+    if (open_braces != close_braces) {
+        ESP_LOGE(TAG, "Brace mismatch: %d open vs %d close — rejecting",
+                 open_braces, close_braces);
+        return NULL;
+    }
+
+    ESP_LOGI(TAG, "cJSON: Checking balance... Braces match perfectly. Passing to parser.");
     return json_start;
 }
 
@@ -343,7 +365,7 @@ static void chart_update(void)
         heap_caps_free(resp);
         return;
     }
-    ESP_LOGI(TAG, "Stripped JSON sequence confirmed. Leading '%c' found.", *json_clean);
+    /* strip_jsonp() now emits detailed extraction/balance logs internally */
 
     /* ---- Parse JSON (§3.2) ---- */
     float prices[MAX_PRICE_POINTS];
@@ -394,10 +416,20 @@ static void chart_update(void)
 
 static void chart_worker_task(void *arg)
 {
+    /* Stack high-water-mark tracking */
+    UBaseType_t chart_min_hwm = 0xFFFF;
+
     /* Initial delay to let WiFi connect */
     vTaskDelay(pdMS_TO_TICKS(10000));
 
     while (1) {
+        /* Track stack depth — cJSON recursive parsing can spike usage */
+        UBaseType_t _hwm = uxTaskGetStackHighWaterMark(NULL);
+        if (_hwm < chart_min_hwm) {
+            chart_min_hwm = _hwm;
+            ESP_LOGW(TAG, "ChartWorker HWM=%u", (unsigned)_hwm);
+        }
+
         chart_update();
         /* Sleep until next notification or timeout */
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CHART_POLL_INTERVAL_MS));

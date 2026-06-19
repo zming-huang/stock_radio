@@ -66,8 +66,10 @@ psram_ringbuf_t *psram_ringbuf_create(size_t size)
         size = RB_MIN_SIZE;
     }
 
-    /* Round down to 4-byte alignment */
-    size &= ~(size_t)3;
+    /* Round down to 32-byte alignment (PSRAM cache line size).
+     * This prevents false-sharing between CPU cache writeback and
+     * DMA reads that land in the same 32-byte cache line. */
+    size &= ~(size_t)31;
 
     psram_ringbuf_t *rb = calloc(1, sizeof(psram_ringbuf_t));
     if (!rb) {
@@ -75,7 +77,7 @@ psram_ringbuf_t *psram_ringbuf_create(size_t size)
         return NULL;
     }
 
-    rb->buffer = (uint8_t *)heap_caps_aligned_calloc(4, 1, size, MALLOC_CAP_SPIRAM);
+    rb->buffer = (uint8_t *)heap_caps_aligned_calloc(32, 1, size, MALLOC_CAP_SPIRAM);
     if (!rb->buffer) {
         ESP_LOGE(TAG, "Failed to allocate %zu bytes in PSRAM", size);
         free(rb);
