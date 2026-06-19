@@ -23,3 +23,6 @@ __pycache__/
 
 # Logs
 *.log
+
+# Embedded git repos (XiaoZhi reference source)
+src/V2-Src-XiaoZhi/
